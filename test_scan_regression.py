@@ -103,6 +103,43 @@ def test_reader_matches_golden(model, ts, png, exp):
         "(reader/cell-extraction regression?)")
 
 
+# Hand-verified ground truth (regression_dumps/truth.json) — what is really
+# printed on each sheet, independent of what any reader version said.  The
+# golden manifest above only detects CHANGE; this floor detects whether the
+# reader is actually RIGHT.  Baseline before the low-light work (2026-12-23)
+# was 411/936; raise the floor when accuracy improves, never lower it.
+TRUTH_FLOOR = 731
+
+
+def test_reader_ground_truth_floor(model):
+    truth = json.loads((DUMP_DIR / "truth.json").read_text())
+    got = 0
+    for ts, tg in truth.items():
+        if ts.startswith("_") or ts.startswith("SHEET_"):
+            continue
+        if isinstance(tg, str):
+            tg = truth[tg]
+        payload = cnn_reader._read_sheet(
+            model, cv2.imread(str(DUMP_DIR / f"in_{ts}.png")))
+        if payload.get("error"):
+            continue
+        used = set()
+        for i in range(len(payload["cards"])):
+            g = _grid_values(payload, i)
+            best = (-1, None)
+            for j, t in enumerate(tg):
+                if j in used:
+                    continue
+                n = sum(1 for r in range(5) for c in range(5)
+                        if (r, c) != FREE and g[r][c] == t[r][c])
+                best = max(best, (n, j))
+            if best[1] is not None:
+                used.add(best[1])
+                got += best[0]
+    assert got >= TRUTH_FLOOR, (
+        f"ground-truth accuracy fell to {got} cells (floor {TRUTH_FLOOR})")
+
+
 def test_manifest_dumps_present():
     assert len(CASES) >= 10, "regression corpus should stay non-trivial"
     for ts, png, exp in CASES:

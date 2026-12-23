@@ -138,6 +138,44 @@ def _warp_sheet(img):
     return cv2.warpPerspective(img, M, (tw, th)), True
 
 
+def _flatten_illumination(img):
+    """Divide out uneven / dim lighting (flat-field correction) while
+    preserving hue, so the fixed brightness/saturation thresholds used by
+    header and grid detection behave as they do under bright, even light.
+
+    Background = paper brightness estimated from the HSV value channel
+    (max of B,G,R, so the blue/teal header bars read as "bright" and only
+    black ink is removed) by a morphological close larger than any digit
+    stroke, then a wide blur.  Each pixel's B,G,R is scaled by
+    paper_ref / background (gain >= 1, capped), which lifts shadowed or
+    dim paper to the well-lit paper level without amplifying the
+    genuinely dark desk/carpet around the sheet (gain fades to 1 where
+    the local background is far darker than paper)."""
+    H, W = img.shape[:2]
+    sw = 320
+    s = sw / W
+    small = cv2.resize(img, (sw, max(1, int(round(H * s)))),
+                       interpolation=cv2.INTER_AREA)
+    v = small.max(axis=2).astype(np.uint8)
+    k = max(9, int(round(sw * 0.05)) | 1)
+    bg = cv2.morphologyEx(v, cv2.MORPH_CLOSE,
+                          cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                                    (k, k)))
+    bg = cv2.GaussianBlur(bg.astype(np.float32), (0, 0), sw * 0.04)
+    ref = float(np.percentile(bg, 97))
+    if ref < 1:
+        return img
+    ratio = bg / ref
+    # Darker than ~0.3x paper is not paper (desk, carpet, laptop): leave it.
+    w = np.clip((ratio - 0.3) / 0.2, 0.0, 1.0)
+    gain = 1.0 + w * (np.clip(1.0 / np.maximum(ratio, 1e-3), 1.0, 3.0) - 1)
+    if float(gain.max()) < 1.08:
+        return img  # already evenly lit: don't touch
+    gain = cv2.resize(gain, (W, H), interpolation=cv2.INTER_LINEAR)
+    out = img.astype(np.float32) * gain[..., None]
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
 def _normalize(img):
     """Downscale to scan scale; stretch luminance so paper is bright while
     preserving hue (teal band detection needs color).  Apply CLAHE to
@@ -561,6 +599,319 @@ def _refit_card_geometry(model, sheet_bgr, card_id, rows, cols,
     return None
 
 
+def _grid_line_maps(sheet_bgr):
+    """Lighting-invariant printed-line response maps (horizontal, vertical).
+
+    Black-hat isolates thin dark strokes regardless of absolute paper
+    brightness; dividing by the local stroke energy makes faint lines in a
+    dim/shadowed region score like crisp lines in a bright one; directional
+    openings then keep only long horizontal / vertical runs (grid lines),
+    discarding digits."""
+    gray = cv2.cvtColor(sheet_bgr, cv2.COLOR_BGR2GRAY)
+    bh = cv2.morphologyEx(
+        gray, cv2.MORPH_BLACKHAT,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))).astype(np.float32)
+    bh /= cv2.GaussianBlur(bh, (0, 0), 25) + 4.0
+    hl = cv2.morphologyEx(bh, cv2.MORPH_OPEN, cv2.getStructuringElement(
+        cv2.MORPH_RECT, (41, 1)))
+    vl = cv2.morphologyEx(bh, cv2.MORPH_OPEN, cv2.getStructuringElement(
+        cv2.MORPH_RECT, (1, 41)))
+    return hl, vl
+
+
+def _fit_lattice_1d(prof, start0, pitch0):
+    """Best evenly spaced 6-line lattice (start, pitch) on a 1-D line
+    profile, searched near the current one.  Interior lines (1..4) carry
+    full weight; the outer two half weight (the top one is often hidden
+    under the header bar, the bottom one is faint on some prints).
+    Returns (score, lines) for the best fit and score of the current one."""
+    n = prof.size
+    if n < 10 or pitch0 < 20:
+        return None
+    pad = np.concatenate([np.zeros(3), prof, np.zeros(3)])
+    # max over +/-2px so a slightly tilted / blurred line still scores
+    mx = np.max(np.stack([pad[i:i + n] for i in range(1, 6)]), axis=0)
+    w = np.array([0.5, 1, 1, 1, 1, 0.5])
+    ks = np.arange(6)
+
+    def score(s, p):
+        ys = np.round(s + p * ks).astype(int)
+        if ys[0] < 0 or ys[-1] >= n:
+            return -1.0
+        return float((mx[ys] * w).sum())
+
+    cur = score(start0, pitch0)
+    best = (cur, start0, pitch0)
+    for p in np.arange(pitch0 * 0.88, pitch0 * 1.12, 0.5):
+        for s in np.arange(start0 - 0.45 * pitch0, start0 + 0.45 * pitch0,
+                           1.0):
+            sc = score(s, p)
+            if sc > best[0]:
+                best = (sc, s, p)
+    sc, s, p = best
+    return sc, cur, [int(round(s + p * k)) for k in range(6)]
+
+
+def _snap_card_to_lines(maps, rows, cols):
+    """Snap one card's (rows, cols) lattice onto the printed grid lines.
+    Returns (rows, cols) — unchanged where the line evidence is not
+    clearly better than the current lattice."""
+    hl, vl = maps
+    H, W = hl.shape
+    new_rows, new_cols = list(rows), list(cols)
+    x0, x1 = max(0, cols[0]), min(W, cols[5])
+    y0 = max(0, rows[0] - int(0.5 * (rows[5] - rows[0]) / 5))
+    y1 = min(H, rows[5] + int(0.5 * (rows[5] - rows[0]) / 5))
+    if x1 - x0 > 50 and y1 - y0 > 50:
+        prof = hl[y0:y1, x0:x1].mean(axis=1)
+        prof = np.convolve(prof, np.ones(3) / 3, mode="same")
+        fit = _fit_lattice_1d(prof, rows[0] - y0, (rows[5] - rows[0]) / 5)
+        if fit and fit[0] > 1.25 * max(fit[1], 1e-3):
+            new_rows = [y0 + v for v in fit[2]]
+            # The header bar is printed OVER the top of row 0, so row 0 is
+            # shorter than the even lattice implies.  The incoming top edge
+            # is header-anchored: never let the fit pull it up into the
+            # header (that crops bar ink into row 0 and misreads it).
+            if new_rows[0] < rows[0] and new_rows[1] - rows[0] > \
+                    0.55 * (new_rows[2] - new_rows[1]):
+                new_rows[0] = rows[0]
+    cx0 = max(0, cols[0] - int(0.5 * (cols[5] - cols[0]) / 5))
+    cx1 = min(W, cols[5] + int(0.5 * (cols[5] - cols[0]) / 5))
+    ry0, ry1 = max(0, new_rows[0]), min(H, new_rows[5])
+    if cx1 - cx0 > 50 and ry1 - ry0 > 50:
+        prof = vl[ry0:ry1, cx0:cx1].mean(axis=0)
+        prof = np.convolve(prof, np.ones(3) / 3, mode="same")
+        fit = _fit_lattice_1d(prof, cols[0] - cx0, (cols[5] - cols[0]) / 5)
+        if fit and fit[0] > 1.25 * max(fit[1], 1e-3):
+            new_cols = [cx0 + v for v in fit[2]]
+    return new_rows, new_cols
+
+
+def _snap_cards_to_lines(model, sheet_bgr, by_card, bboxes):
+    """Low-light geometry refinement for every card: snap the lattice onto
+    the printed grid lines (lighting-normalized, see _grid_line_maps) and
+    keep it only when the CNN agrees (decoded mean confidence does not
+    drop).  Dim / shadowed photos are where the brightness-threshold
+    geometry drifts by a third of a row; the line response is far less
+    sensitive to exposure."""
+    if os.environ.get("CNN_LINE_SNAP", "1") == "0":
+        return
+    maps = None
+    for cid in sorted(by_card):
+        lat = _recover_lattice(bboxes.get(cid, {}))
+        if lat is None:
+            continue
+        rows, cols = lat
+        if maps is None:
+            maps = _grid_line_maps(sheet_bgr)
+        nrows, ncols = _snap_card_to_lines(maps, rows, cols)
+        if nrows == list(rows) and ncols == list(cols):
+            continue
+        old = _card_decode_batched(model, sheet_bgr, rows, cols)
+        new = _card_decode_batched(model, sheet_bgr, nrows, ncols)
+        if old is None or new is None or new[0] < old[0] - 0.005:
+            if old is not None and new is not None:
+                print(f"[snap] card{cid} line-fit rejected "
+                      f"(mc {old[0]:.3f} -> {new[0]:.3f})", flush=True)
+            continue
+        cells, boxes = _crop_card_cells(sheet_bgr, ncols, nrows)
+        if len(cells) < 24:
+            continue
+        print(f"[snap] card{cid} rows {list(rows)} -> {nrows} cols "
+              f"{list(cols)} -> {ncols} (mc {old[0]:.3f} -> {new[0]:.3f})",
+              flush=True)
+        by_card[cid] = cells
+        bboxes[cid] = boxes
+
+
+def _profile_peaks(prof, rel=0.25, mind=20):
+    """Local maxima of a smoothed 1-D line profile -> [(pos, strength)]."""
+    p = np.convolve(prof, np.ones(5) / 5, mode="same")
+    t = rel * float(np.percentile(p, 99.5))
+    out = []
+    for i in range(2, p.size - 2):
+        if p[i] > t and p[i] == p[max(0, i - mind):i + mind].max():
+            out.append((i, float(p[i])))
+    return out
+
+
+def _four_line_groups(peaks, gmin, gmax):
+    """Evenly spaced runs of 4 peaks (a card's 4 interior grid lines) ->
+    [(score, [l1, l2, l3, l4])], best first.  Gaps must agree to ~12%, so
+    digit rows, paper edges and desk clutter don't pass."""
+    pos = [p for p, _ in peaks]
+    st = {p: s for p, s in peaks}
+    groups = []
+    for i, a in enumerate(pos):
+        for b in pos[i + 1:]:
+            g = b - a
+            if g < gmin:
+                continue
+            if g > gmax:
+                break
+            line = [a, b]
+            for k in (2, 3):
+                want = a + k * g
+                near = [p for p in pos if abs(p - want) <= 0.12 * g]
+                if not near:
+                    break
+                line.append(min(near, key=lambda p: abs(p - want)))
+            if len(line) == 4:
+                gaps = np.diff(line)
+                if gaps.max() - gaps.min() <= 0.2 * gaps.mean():
+                    groups.append((sum(st[p] for p in line), line))
+    groups.sort(key=lambda t: -t[0])
+    return groups
+
+
+def _line_lattice_cards(sheet_bgr, maps=None, max_cards=3):
+    """Header-colour-independent card finder for dim / low-saturation
+    sheets (gray, brown, pink, yellow prints in room light) where header
+    detection finds too few cards.  Every card's 5x5 grid shows four
+    evenly spaced interior horizontal and vertical lines; those survive
+    low light in the normalized line maps even when the header bar's
+    colour does not.  Returns [(rows, cols)] sorted top to bottom, where
+    row 0's top is extrapolated (the caller refines it: the header bar is
+    printed over the top of row 0)."""
+    hl, vl = maps if maps is not None else _grid_line_maps(sheet_bgr)
+    H, W = hl.shape
+    vg = _four_line_groups(_profile_peaks(vl.mean(axis=0)),
+                           0.05 * W, 0.2 * W)
+    if not vg:
+        # Perspective / rotation can keep the three cards' columns from
+        # lining up over the whole height: use the best horizontal band.
+        bh = max(40, H // 6)
+        for y in range(0, H - bh + 1, max(1, H // 12)):
+            g = _four_line_groups(
+                _profile_peaks(vl[y:y + bh].mean(axis=0)), 0.05 * W, 0.2 * W)
+            if g and (not vg or g[0][0] > vg[0][0]):
+                vg = g
+    if not vg:
+        return []
+    cols_sheet = vg[0][1]
+    cx_sheet = float(np.mean(cols_sheet))
+    pc = float(np.mean(np.diff(cols_sheet)))
+    x0 = max(0, int(cols_sheet[0] - pc))
+    x1 = min(W, int(cols_sheet[-1] + pc))
+    hg = _four_line_groups(_profile_peaks(hl[:, x0:x1].mean(axis=1)),
+                           0.5 * pc, 1.4 * pc)
+    chosen = []
+    for sc, ln in hg:
+        p = float(np.mean(np.diff(ln)))
+        lo, hi = ln[0] - p, ln[-1] + p
+        if all(hi < clo or lo > chi for clo, chi, _ in chosen):
+            chosen.append((lo, hi, ln))
+        if len(chosen) == max_cards:
+            break
+    cards = []
+    for lo, hi, ln in sorted(chosen):
+        p = float(np.mean(np.diff(ln)))
+        rows = [int(round(ln[0] - p))] + list(ln) + [int(round(ln[-1] + p))]
+        # Columns per card (perspective changes them down the sheet).
+        ya, yb = max(0, int(ln[0])), min(H, int(ln[-1]))
+        g = _four_line_groups(
+            _profile_peaks(vl[ya:yb, :].mean(axis=0)), 0.6 * pc, 1.4 * pc)
+        g = [t for t in g if abs(np.mean(t[1]) - cx_sheet) < 0.8 * pc] or \
+            [(0, cols_sheet)]
+        cl = g[0][1]
+        q = float(np.mean(np.diff(cl)))
+        cols = [int(round(cl[0] - q))] + list(cl) + [int(round(cl[-1] + q))]
+        if rows[0] < 0 or rows[5] >= H or cols[0] < 0 or cols[5] >= W:
+            continue
+        cards.append((rows, cols))
+    return cards
+
+
+def _refine_row0_top(model, sheet_bgr, rows, cols):
+    """Pick row 0's top edge: the header bar overprints the top of row 0,
+    so try progressively lower tops and keep the one the CNN reads best."""
+    best = None
+    p = rows[2] - rows[1]
+    for f in (1.0, 0.9, 0.8, 0.7):
+        r = [rows[1] - int(round(f * p))] + list(rows[1:])
+        res = _card_decode_batched(model, sheet_bgr, r, cols, rows_keep=(0,))
+        if res is not None and (best is None or res[0] > best[0] + 0.01):
+            best = (res[0], r)
+    return best[1] if best else rows
+
+
+def _adopt_line_lattice_cards(model, sheet_bgr, by_card, bboxes):
+    """Fallback for dim / low-colour sheets: when the header-based geometry
+    found fewer than 3 cards, or a card decodes poorly, rebuild cards from
+    the grid lines alone (_line_lattice_cards) and keep, per card slot,
+    whichever lattice the CNN reads more confidently.  Never adopts a
+    lattice card below REVIEW_MEAN_CONF, so a clean sheet is untouched."""
+    if os.environ.get("CNN_LINE_CARDS", "1") == "0":
+        return
+    cur = {}
+    for cid in sorted(by_card):
+        lat = _recover_lattice(bboxes.get(cid, {}))
+        if lat is None:
+            return  # unknown geometry shape: leave it alone
+        res = _card_decode_batched(model, sheet_bgr, lat[0], lat[1])
+        cur[cid] = (res[0] if res else 0.0, lat)
+    if len(cur) >= 3 and min(v[0] for v in cur.values()) >= 0.85:
+        return  # healthy read: nothing to fix
+    found = _line_lattice_cards(sheet_bgr)
+    if len(found) < len(cur) or len(found) < 2:
+        return
+    new = []
+    H = sheet_bgr.shape[0]
+    for rows, cols in found:
+        # The header bar's bottom edge can masquerade as a grid line,
+        # making the 4-line group one row too high (or low): let the CNN
+        # choose between the group and its one-row shifts.
+        p = int(round((rows[5] - rows[0]) / 5))
+        best = None
+        for d in (0, p, -p):
+            r = [y + d for y in rows]
+            if r[0] < 0 or r[5] >= H:
+                continue
+            r = _refine_row0_top(model, sheet_bgr, r, cols)
+            res = _card_decode_batched(model, sheet_bgr, r, cols)
+            if res is not None and (best is None or res[0] > best[0] + 0.02):
+                best = (res[0], (r, cols))
+        if best is None:
+            return
+        new.append(best)
+    # Match line-lattice cards to existing ones by vertical overlap.
+    merged = []
+    used = set()
+    for mc, (rows, cols) in new:
+        match = None
+        for cid, (omc, (orows, ocols)) in cur.items():
+            if cid in used:
+                continue
+            ov = min(rows[5], orows[5]) - max(rows[0], orows[0])
+            if ov > 0.5 * (rows[5] - rows[0]):
+                match = cid
+                break
+        if match is not None:
+            used.add(match)
+            omc, olat = cur[match]
+            merged.append((mc, (rows, cols)) if mc > omc + 0.05
+                          else (omc, olat))
+        else:
+            merged.append((mc, (rows, cols)))
+    if any(cid not in used and cur[cid][0] >= 0.85 for cid in cur):
+        return  # would drop a card that reads fine: lattice disagrees
+    if any(mc < REVIEW_MEAN_CONF for mc, _ in merged):
+        return
+    old_score = sum(v[0] for v in cur.values())
+    new_score = sum(mc for mc, _ in merged)
+    if new_score <= old_score + 0.1:
+        return
+    by_card.clear()
+    bboxes.clear()
+    for i, (mc, (rows, cols)) in enumerate(merged, start=1):
+        cells, boxes = _crop_card_cells(sheet_bgr, cols, rows)
+        by_card[i] = cells
+        bboxes[i] = boxes
+    print(f"[lines] line-lattice cards adopted: "
+          f"{[round(v[0], 2) for v in cur.values()]} -> "
+          f"{[round(m, 2) for m, _ in merged]}", flush=True)
+
+
 def _scale_boxes(boxes, orig_shape, new_shape):
     """Scale box coordinates from original image to normalized image."""
     oh, ow = orig_shape[:2]
@@ -576,6 +927,8 @@ def read_sheet_bytes(model, data, forced_bands=None):
     """Read a full photo (raw bytes) -> server-shaped /scan-card payload.
     forced_bands: 3 y-rows (user taps) pinning each card's header band."""
     orig = load_photo_bytes(data)
+    if os.environ.get("CNN_FLATTEN", "1") != "0":
+        orig = _flatten_illumination(orig)
     # Detect card geometry on ORIGINAL image (before normalization)
     # because normalization changes color statistics and breaks header detection.
     from photo_sheet_cells import teal_card_bboxes
@@ -752,6 +1105,9 @@ def _read_sheet(model, sheet_bgr, forced_bands=None, pre_boxes=None,
         _adopt_contrast_last_card(model, sheet_bgr, by_card, bboxes, trace)
     else:
         by_card, bboxes = cells_from(sheet_bgr, trace)
+    _snap_cards_to_lines(model, sheet_bgr, by_card, bboxes)
+    if not forced_bands:
+        _adopt_line_lattice_cards(model, sheet_bgr, by_card, bboxes)
     for c in trace.get("cards", []):
         dbg_line = (f"[geo] card{c['card']} rows={c['rows']} "
                     f"cols={c['cb_used']} ext={trace.get('x0')}..{trace.get('x1')}"
